@@ -7,6 +7,7 @@ import { Aside } from './mdx/aside/aside';
 import { CodeBlock } from './mdx/code-block/code-block';
 import { CodeBlockPre } from './mdx/code-block/code-block-pre';
 import { CodeRef } from './mdx/code-ref';
+import { ConsoleError } from './mdx/console-error';
 import { linkedHeadingComponents } from './mdx/linked-heading';
 import { PostImage } from './mdx/post-image';
 import { PostModel } from './mdx/post-model/post-model';
@@ -22,6 +23,7 @@ export const mdxComponents = {
   Aside,
   CodeBlock,
   CodeRef,
+  ConsoleError,
   HighlightedText,
   PostImage,
   PostModel,
