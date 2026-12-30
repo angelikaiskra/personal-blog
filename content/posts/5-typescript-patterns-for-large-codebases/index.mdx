@@ -1,0 +1,316 @@
+---
+title: '5 TypeScript patterns for large codebases'
+slug: '5-typescript-patterns-for-large-codebases'
+excerpt: 'A few useful TypeScript patterns that help keep large codebases under control. Learn how to make the compiler catch forgotten cases, impossible states and wrong props before they reach production.'
+created: '2026-12-30'
+lastUpdated: '2026-12-30'
+categories: ['typescript']
+published: true
+---
+
+In TypeScript projects, it’s all fun and games while the codebase is small. But as the codebase grows and more people start working on it, keeping everything consistent becomes harder. Things can get out of hand surprisingly quickly.
+
+TypeScript is great at catching common mistakes, but just using it doesn't make the entire app type-safe. We need to help it a little by introducing good patterns and taking advantage of what TS gives us.
+
+The better our types describe the rules of the app, the more problems the compiler can catch before they reach production.
+
+In this article, I'll share five TypeScript patterns that I find especially useful when building and maintaining large applications.
+
+## 1. `assertUnreachable`
+
+```ts
+function assertUnreachable(x: never): never {
+  throw new Error(`Unexpected value: ${JSON.stringify(x)}`);
+}
+
+type OrderStatus = 'pending' | 'paid' | 'shipped';
+
+function getStatusMessage(status: OrderStatus): string {
+  switch (status) {
+    case 'pending':
+      return t('WAITING_FOR_PAYMENT');
+    case 'paid':
+      return t('PREPARING_ORDER');
+    case 'shipped':
+      return t('ORDER_SHIPPED');
+    default:
+      return assertUnreachable(status);
+  }
+}
+```
+
+`assertUnreachable` tells the compiler that every `OrderStatus` has to be handled in our code. If we add a new `payment_failed` status, TypeScript will highlight this to us and throw a useful error message:
+
+<ConsoleError
+  line="16"
+  code="      return assertUnreachable(status);"
+  highlight="status"
+>
+  Argument of type '"payment_failed"' is not assignable to parameter of
+  type 'never'.
+</ConsoleError>
+
+This pattern also protects us at runtime. If the API sends a status that our types don't know about, the function throws a clear error instead of silently returning `undefined`.
+
+<Aside>
+Since TypeScript 4.9, we can get similar result without a helper, using `satisfies never` instead:
+
+```ts
+default:
+  throw new Error(`Unhandled status: ${status satisfies never}`);
+```
+
+`satisfies` disappears after compilation, so on its own, it won't protect us from runtime error. Remember to pair it up with `throw new Error()` to make sure an unexpected value results in an actual failure.
+
+</Aside>
+
+## 2. `satisfies` with `as const`
+
+A `switch` is not the only place where we can forget about a status.
+
+Let's say each status has its own badge color:
+
+```ts
+const STATUS_COLORS = {
+  pending: 'orange',
+  paid: 'blue',
+  shipped: 'green',
+} as const satisfies Record<OrderStatus, string>;
+
+type StatusColor = (typeof STATUS_COLORS)[OrderStatus];
+// 'orange' | 'blue' | 'green'
+```
+
+There are two things going on here:
+
+- `satisfies` checks that every status has a color and that there are no extra keys.
+- `as const` keeps the exact values, like `'orange'` instead of `string` and makes the object read-only for TypeScript.
+
+Now a `Badge` component can accept `StatusColor` instead of any string and a typo will result in an error.
+
+```tsx
+<Badge color={STATUS_COLORS.paid}>Paid</Badge> // ✅ OK
+<Badge color="gren">Shipped</Badge>            // ❌ Error
+```
+
+This pattern has actually helped my team at work recently. The backend changed order statuses in our app. Normally, we wouldn't even know about it on the frontend until they told us. Luckily, we use automatically generated API clients. Once we updated the API client package, TypeScript instantly showed us an error in every object or component that didn't match the new statuses. We knew exactly what needed to be updated on frontend.
+
+## 3. `assertDefined`
+
+As the name suggests, this helper asserts that the given value is defined. It's useful when we know for sure that a certain value exists, but TypeScript doesn't.
+
+A classic example is `find`, which can always return `undefined`:
+
+```ts
+const product = products.find((p) => p.id === productId);
+
+product.name; // ❌ Error: 'product' is possibly 'undefined'
+```
+
+We can use `assertDefined` to handle the error:
+
+```ts
+function assertDefined<T>(
+  value: T,
+  message = 'Expected value to be defined',
+): asserts value is NonNullable<T> {
+  if (value === undefined || value === null) {
+    throw new Error(message);
+  }
+}
+```
+
+And use it right after `find`:
+
+```ts
+const product = products.find((p) => p.id === productId);
+assertDefined(product, `Product ${productId} not found`);
+
+product.name; // ✅ Product is no longer possibly undefined
+```
+
+We could also use `!` and move on, but that would only silence the compiler. If we're wrong and the value doesn't exist, the app would crash in later steps. `assertDefined` actually checks the value and fails right away with a clear message.
+
+Use `assertDefined` only when you know that the value is there. If the product can simply not exist, for example, because someone opened an old link, it's safer to handle it with a normal `if`.
+
+## 4. Discriminated unions instead of booleans
+
+In many codebases, the state of an API request is described with a few booleans:
+
+```ts
+interface OrdersDashboardState {
+  isLoading: boolean;
+  isSuccess: boolean;
+  isError: boolean;
+  orders?: Order[];
+  error?: string;
+}
+```
+
+It looks right, but can you see the problem? 👀
+
+Three booleans give us 8 possible combinations and only 4 of them make sense. Nothing stops us from having `isLoading` and `isError` set to true at the same time.
+
+This approach often causes developers to add many conditions in components to determine which combination is valid. Also, if every feature has its own version of this interface, there's a high chance that they will drift apart.
+
+It's better to introduce a generic model for all our API requests:
+
+```ts
+enum QueryStatus {
+  Initial = 'initial',
+  Loading = 'loading',
+  Success = 'success',
+  Failure = 'failure',
+}
+
+type QueryResponse<T> =
+  | { status: QueryStatus.Initial }
+  | { status: QueryStatus.Loading }
+  | { status: QueryStatus.Success; data: T }
+  | { status: QueryStatus.Failure; error: Error };
+```
+
+Now a request can only be in one state at a time and data exists only when the request succeeded. We can use it in a component:
+
+```tsx
+const OrdersDashboard = (): React.JSX.Element => {
+  const ordersQuery: QueryResponse<Order[]> = useOrdersQuery();
+
+  switch (ordersQuery.status) {
+    case QueryStatus.Initial:
+    case QueryStatus.Loading:
+      return <OrdersSkeleton />;
+
+    case QueryStatus.Success:
+      return <OrdersTable orders={ordersQuery.data} />;
+
+    case QueryStatus.Failure:
+      return <ErrorMessage error={ordersQuery.error} />;
+
+    default:
+      return assertUnreachable(ordersQuery);
+  }
+};
+```
+
+Or if you don't want to repeat this switch in every place, you can move it to a generic component:
+
+```tsx
+interface QueryViewResolverProps<T> {
+  query: QueryResponse<T>;
+  initial: ReactNode;
+  loading: ReactNode;
+  success: (data: T) => ReactNode;
+  failure: (error: Error) => ReactNode;
+}
+
+function QueryViewResolver<T>({
+  query,
+  initial,
+  loading,
+  success,
+  failure,
+}: QueryViewResolverProps<T>): ReactNode {
+  switch (query.status) {
+    case QueryStatus.Initial:
+      return initial;
+    case QueryStatus.Loading:
+      return loading;
+    case QueryStatus.Success:
+      return success(query.data);
+    case QueryStatus.Failure:
+      return failure(query.error);
+    default:
+      return assertUnreachable(query);
+  }
+}
+```
+
+And use it as follows:
+
+```tsx
+const OrdersDashboard = () => {
+  const ordersQuery = useOrdersQuery();
+
+  return (
+    <QueryViewResolver
+      query={ordersQuery}
+      initial={<OrdersSkeleton />}
+      loading={<OrdersSkeleton />}
+      success={(orders) => <OrdersTable orders={orders} />}
+      failure={(error) => <ErrorMessage error={error} />}
+    />
+  );
+};
+```
+
+## 5. XOR / ExactlyOne
+
+Sometimes a component should accept exactly one of several sets of props. For example, a button in our shop can be a link, an action or a form submit, but never two of them at once:
+
+```ts
+type LinkProps = { href: string };
+type ActionProps = { onClick: () => void };
+type SubmitProps = { type: 'submit' };
+```
+
+The first idea is usually a plain union: `LinkProps | ActionProps | SubmitProps`. It sounds reasonable, but TypeScript would still let us pass all three at once. We need to forbid the props of the other variants:
+
+```ts
+type AllKeys<T> = T extends unknown ? keyof T : never;
+
+type ExactlyOne<T, All = T> = T extends unknown
+  ? T & { [K in Exclude<AllKeys<All>, keyof T>]?: never }
+  : never;
+```
+
+Now we can use it like:
+
+```ts
+type ButtonProps = { children: ReactNode } & ExactlyOne<
+  LinkProps | ActionProps | SubmitProps
+>;
+```
+
+And the compiler highlights every wrong combination:
+
+```tsx
+// ✅ OK
+<Button href="/cart">Cart</Button>
+<Button onClick={save}>Save</Button>
+<Button type="submit">Send</Button>
+
+// ❌ Error
+<Button href="/cart" onClick={save}>Cart</Button>
+<Button type="submit" onClick={save}>Send</Button>
+<Button>Nothing</Button>
+```
+
+<Aside>
+For only two variants, writing the union by hand is often simpler:
+
+```ts
+type ButtonProps = { children: ReactNode } & (
+  { href: string; onClick?: never } | { href?: never; onClick: () => void }
+);
+```
+
+Use `ExactlyOne` where you need to handle many sets of props.
+
+</Aside>
+
+## Final thoughts
+
+You and your team can agree on some of these patterns, but then somebody forgets about them. Or lets AI do all the work and doesn't check the code afterwards. Or you can have a new joiner that wasn’t present at the meeting where you agreed on everything.
+
+Often over time, shared knowledge drifts apart.
+
+That's why I recommend enforcing the rules through tooling whenever possible. If the same problem keeps coming up in code review, it's probably a good candidate for an ESLint rule.
+
+There are lots of ready-to-use rules in [`@typescript-eslint/eslint-plugin`](https://typescript-eslint.io/rules/). Check them out! Or you can also create your own, [custom ESLint rules](https://eslint.org/docs/latest/extend/custom-rules).
+
+But remember, more types and more rules don't automatically make your codebase easier to maintain. **What matters most is that they accurately describe how your app should work**.
+
+<br />
+
+Do you use any of these patterns in your projects? Or maybe you have a favorite one that I missed? Let me know in the comments!
